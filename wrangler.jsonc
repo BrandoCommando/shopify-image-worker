@@ -1,0 +1,23 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "shopify-image-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-16",
+  "observability": {
+    "enabled": true
+  },
+  "cache": {
+    "enabled": true
+  },
+  "images": {
+    "binding": "IMAGES"
+    // Set "remote": true to use the full Cloudflare Images service during `wrangler dev`
+    // instead of the offline local simulator (requires `wrangler login`).
+  },
+  "vars": {
+    // Comma-separated hostnames allowed as `?url=` image sources (prevents open-proxy SSRF).
+    // Add custom Shopify storefront domains here if serving images from `/cdn/shop/...`.
+    "ALLOWED_HOSTS": "cdn.shopify.com",
+    "CACHE_CONTROL": "public, max-age=86400, stale-while-revalidate=604800"
+  }
+}
