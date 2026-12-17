@@ -210,11 +210,69 @@ describe("routing and HTTP methods", () => {
     expect(fetchSpy.mock.calls[0]?.[0]).toBe(`${SAMPLE_SHOPIFY_URL}?v=222`);
   });
 
-  it("returns 404 when a relative path image is missing upstream", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response("not found", { status: 404 }));
+  it("tries products then files for bare relative paths", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("not found", { status: 404 }))
+      .mockResolvedValueOnce(mockUpstreamImage("image/jpeg"));
     const { images } = createMockImages();
-    const res = await handleRequest(new Request("https://worker.example/other"), makeEnv(images));
+
+    const res = await handleRequest(
+      new Request("https://worker.example/HC_6098_Full_c5433navy_20d.jpg?v=1618415963&format=webp"),
+      makeEnv(images),
+    );
+
+    expect(res.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(
+      `${DEFAULT_BASE_URL}products/HC_6098_Full_c5433navy_20d.jpg?v=1618415963`,
+    );
+    expect(fetchSpy.mock.calls[1]?.[0]).toBe(
+      `${DEFAULT_BASE_URL}files/HC_6098_Full_c5433navy_20d.jpg?v=1618415963`,
+    );
+  });
+
+  it("uses products on the first try for bare relative paths", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(mockUpstreamImage("image/jpeg"));
+    const { images } = createMockImages();
+
+    const res = await handleRequest(
+      new Request("https://worker.example/shirt.jpg?format=webp"),
+      makeEnv(images),
+    );
+
+    expect(res.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(`${DEFAULT_BASE_URL}products/shirt.jpg`);
+  });
+
+  it("does not fall back when the path already includes products or files", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("not found", { status: 404 }));
+    const { images } = createMockImages();
+
+    const res = await handleRequest(
+      new Request("https://worker.example/files/missing.jpg"),
+      makeEnv(images),
+    );
+
     expect(res.status).toBe(404);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(`${DEFAULT_BASE_URL}files/missing.jpg`);
+  });
+
+  it("returns 404 when a bare relative path misses both products and files", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("not found", { status: 404 }))
+      .mockResolvedValueOnce(new Response("not found", { status: 404 }));
+    const { images } = createMockImages();
+    const res = await handleRequest(new Request("https://worker.example/other.jpg"), makeEnv(images));
+    expect(res.status).toBe(404);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
   it("returns 405 for non-GET/HEAD requests on root and image paths", async () => {

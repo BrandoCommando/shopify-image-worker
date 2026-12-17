@@ -97,6 +97,8 @@ export function parseImageBaseUrl(raw: string | undefined): URL {
   return parsed;
 }
 
+const SHOPIFY_ASSET_ROOTS = new Set(["products", "files"]);
+
 export function resolvePathSourceUrl(pathname: string, baseUrl: URL): URL {
   const relativePath = pathname.startsWith("/") ? pathname.slice(1) : pathname;
   if (relativePath === "" || relativePath.startsWith("/") || relativePath.endsWith("/")) {
@@ -144,6 +146,47 @@ export function resolvePathSourceUrl(pathname: string, baseUrl: URL): URL {
   }
 
   return resolved;
+}
+
+/**
+ * Resolves a request pathname to one or more upstream source URLs.
+ *
+ * Paths already under `products/` or `files/` resolve as-is. Bare paths
+ * (e.g. `/shirt.jpg`) try `products/` first, then `files/`.
+ */
+export function resolvePathSourceCandidates(pathname: string, baseUrl: URL): URL[] {
+  const relativePath = pathname.startsWith("/") ? pathname.slice(1) : pathname;
+  const firstSegment = relativePath.split("/")[0] ?? "";
+
+  let decodedFirst: string;
+  try {
+    decodedFirst = decodeURIComponent(firstSegment);
+  } catch {
+    throw new HttpError(400, "Invalid image path encoding");
+  }
+
+  if (SHOPIFY_ASSET_ROOTS.has(decodedFirst)) {
+    return [resolvePathSourceUrl(pathname, baseUrl)];
+  }
+
+  // Reject bare paths that URL() would treat as absolute (e.g. `http:evil.example/a.png`)
+  // before we prefix them with products/ or files/.
+  try {
+    const bare = new URL(relativePath, baseUrl);
+    if (bare.origin !== baseUrl.origin) {
+      throw new HttpError(400, "Invalid image path");
+    }
+  } catch (error) {
+    if (error instanceof HttpError) {
+      throw error;
+    }
+    throw new HttpError(400, "Invalid image path");
+  }
+
+  return [
+    resolvePathSourceUrl(`/products/${relativePath}`, baseUrl),
+    resolvePathSourceUrl(`/files/${relativePath}`, baseUrl),
+  ];
 }
 
 export function parseAllowedHosts(raw: string | undefined): Set<string> {

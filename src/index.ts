@@ -1,5 +1,5 @@
 import { HttpError, jsonResponse } from "./errors";
-import { fetchSourceImage } from "./fetch-image";
+import { fetchSourceImage, fetchSourceImageWithFallback } from "./fetch-image";
 import { transformImage } from "./transform";
 import {
   applyCacheBustVersion,
@@ -7,7 +7,7 @@ import {
   parseImageBaseUrl,
   parseTransformParams,
   resolveOutputFormat,
-  resolvePathSourceUrl,
+  resolvePathSourceCandidates,
   validateSourceUrl,
 } from "./validation";
 
@@ -71,7 +71,7 @@ export async function handleRequest(request: Request, env: WorkerEnv): Promise<R
 
   try {
     const allowedHosts = parseAllowedHosts(env.ALLOWED_HOSTS);
-    let sourceUrl: URL;
+    let sourceCandidates: URL[];
     let fetchAllowedHosts = allowedHosts;
 
     if (url.pathname === "/") {
@@ -79,21 +79,22 @@ export async function handleRequest(request: Request, env: WorkerEnv): Promise<R
       if (!rawUrl || rawUrl.trim() === "") {
         throw new HttpError(400, "Missing image path or url query parameter");
       }
-      sourceUrl = validateSourceUrl(rawUrl, allowedHosts);
+      sourceCandidates = [validateSourceUrl(rawUrl, allowedHosts)];
     } else {
       const baseUrl = parseImageBaseUrl(env.IMAGE_BASE_URL);
       fetchAllowedHosts = new Set(allowedHosts);
       fetchAllowedHosts.add(baseUrl.hostname.toLowerCase());
-      sourceUrl = validateSourceUrl(
-        resolvePathSourceUrl(url.pathname, baseUrl).toString(),
-        fetchAllowedHosts,
+      sourceCandidates = resolvePathSourceCandidates(url.pathname, baseUrl).map((candidate) =>
+        validateSourceUrl(candidate.toString(), fetchAllowedHosts),
       );
     }
 
     const params = parseTransformParams(url.searchParams);
-    sourceUrl = applyCacheBustVersion(sourceUrl, params.v);
+    sourceCandidates = sourceCandidates.map((candidate) =>
+      applyCacheBustVersion(candidate, params.v),
+    );
 
-    const downloaded = await fetchSourceImage(sourceUrl, fetchAllowedHosts);
+    const downloaded = await fetchSourceImageWithFallback(sourceCandidates, fetchAllowedHosts);
     const outputFormat = resolveOutputFormat(
       params.format,
       request.headers.get("Accept"),

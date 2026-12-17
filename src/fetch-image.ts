@@ -28,6 +28,38 @@ async function discardBody(response: Response): Promise<void> {
   }
 }
 
+/**
+ * Tries each candidate URL in order. On 404/410, continues to the next
+ * candidate; any other error fails immediately.
+ */
+export async function fetchSourceImageWithFallback(
+  candidates: URL[],
+  allowedHosts: Set<string>,
+): Promise<DownloadedImage> {
+  if (candidates.length === 0) {
+    throw new HttpError(400, "Invalid image path");
+  }
+
+  let lastNotFound: HttpError | undefined;
+  for (let i = 0; i < candidates.length; i++) {
+    try {
+      return await fetchSourceImage(candidates[i]!, allowedHosts);
+    } catch (error) {
+      if (
+        error instanceof HttpError &&
+        error.status === 404 &&
+        i < candidates.length - 1
+      ) {
+        lastNotFound = error;
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  throw lastNotFound ?? new HttpError(404, "Source image not found");
+}
+
 export async function fetchSourceImage(
   initialUrl: URL,
   allowedHosts: Set<string>,
