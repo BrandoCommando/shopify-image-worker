@@ -51,6 +51,11 @@ const COLOR_PATTERN =
 
 export interface ParsedTransformParams {
   trim?: ImageTransform["trim"];
+  /**
+   * Resize options. When `height` is set without `width`, it is treated as a
+   * minimum height: sources already at/above that height are left unresized;
+   * shorter sources are enlarged to that height with aspect ratio preserved.
+   */
   resize: Omit<ImageTransform, "trim">;
   format: RequestedFormat;
   quality?: number;

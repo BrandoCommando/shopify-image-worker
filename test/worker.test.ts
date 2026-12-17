@@ -397,6 +397,64 @@ describe("transform parameter validation", () => {
   });
 });
 
+describe("minimum height (height without width)", () => {
+  it("upscales shorter sources to the requested height and preserves aspect ratio", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(mockUpstreamImage("image/jpeg"));
+    const { images, calls } = createMockImages({
+      info: { format: "image/jpeg", fileSize: 1000, width: 1400, height: 600 },
+    });
+
+    const res = await handleRequest(
+      new Request(
+        `https://worker.example/?url=${encodeURIComponent(SAMPLE_SHOPIFY_URL)}&height=800&format=webp`,
+      ),
+      makeEnv(images),
+    );
+
+    expect(res.status).toBe(200);
+    expect(calls.infoCount).toBe(1);
+    expect(calls.transforms).toEqual([{ height: 800, fit: "contain" }]);
+    expect(calls.outputs).toEqual([{ format: "image/webp" }]);
+  });
+
+  it("skips resize when the source is already at least the minimum height", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(mockUpstreamImage("image/jpeg"));
+    const { images, calls } = createMockImages({
+      info: { format: "image/jpeg", fileSize: 1000, width: 1400, height: 600 },
+    });
+
+    const res = await handleRequest(
+      new Request(
+        `https://worker.example/?url=${encodeURIComponent(SAMPLE_SHOPIFY_URL)}&height=500&format=webp`,
+      ),
+      makeEnv(images),
+    );
+
+    expect(res.status).toBe(200);
+    expect(calls.infoCount).toBe(1);
+    expect(calls.transforms).toEqual([]);
+    expect(calls.outputs).toEqual([{ format: "image/webp" }]);
+  });
+
+  it("does not treat height as a minimum when width is also provided", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(mockUpstreamImage("image/png"));
+    const { images, calls } = createMockImages({
+      info: { format: "image/png", fileSize: 1000, width: 1400, height: 600 },
+    });
+
+    const res = await handleRequest(
+      new Request(
+        `https://worker.example/?url=${encodeURIComponent(SAMPLE_SHOPIFY_URL)}&width=700&height=500&format=png`,
+      ),
+      makeEnv(images),
+    );
+
+    expect(res.status).toBe(200);
+    expect(calls.infoCount).toBe(0);
+    expect(calls.transforms).toEqual([{ width: 700, height: 500 }]);
+  });
+});
+
 describe("square padding", () => {
   it("pads landscape images to max(width, height) with fit=pad", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(mockUpstreamImage("image/jpeg"));

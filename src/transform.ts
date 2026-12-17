@@ -1,18 +1,25 @@
 import { HttpError } from "./errors";
 import { MAX_DIMENSION, type ParsedTransformParams, type ResolvedOutputFormat } from "./validation";
 
+function requireRasterDimensions(info: ImageInfoResponse, action: string): {
+  width: number;
+  height: number;
+} {
+  if (!("width" in info) || !("height" in info)) {
+    throw new HttpError(422, `Cannot ${action} SVG images`);
+  }
+  if (info.width < 1 || info.height < 1) {
+    throw new HttpError(422, "Source image has invalid dimensions");
+  }
+  return { width: info.width, height: info.height };
+}
+
 function buildSquareResize(
   info: ImageInfoResponse,
   params: ParsedTransformParams,
 ): Omit<ImageTransform, "trim"> {
-  if (!("width" in info) || !("height" in info)) {
-    throw new HttpError(422, "Cannot apply square padding to SVG images");
-  }
-
-  const side = Math.min(Math.max(info.width, info.height), MAX_DIMENSION);
-  if (side < 1) {
-    throw new HttpError(422, "Source image has invalid dimensions for square padding");
-  }
+  const { width, height } = requireRasterDimensions(info, "apply square padding to");
+  const side = Math.min(Math.max(width, height), MAX_DIMENSION);
 
   const resize: Omit<ImageTransform, "trim"> = {
     ...params.resize,
@@ -26,6 +33,37 @@ function buildSquareResize(
   }
 
   return resize;
+}
+
+/**
+ * Height without width is a minimum-height upscale:
+ * - source already taller/equal → skip resize
+ * - source shorter → enlarge to that height, preserve aspect ratio
+ */
+function buildMinHeightResize(
+  info: ImageInfoResponse,
+  params: ParsedTransformParams,
+): Omit<ImageTransform, "trim"> {
+  const minHeight = params.resize.height;
+  if (minHeight === undefined) {
+    return params.resize;
+  }
+
+  const { height } = requireRasterDimensions(info, "apply height-only resize to");
+  if (height >= minHeight) {
+    return {};
+  }
+
+  return {
+    ...params.resize,
+    height: minHeight,
+    // Default fit allows enlargement; scale-down would no-op on smaller sources.
+    fit: params.resize.fit ?? "contain",
+  };
+}
+
+function isHeightOnlyResize(resize: Omit<ImageTransform, "trim">): boolean {
+  return resize.height !== undefined && resize.width === undefined;
 }
 
 /**
@@ -43,12 +81,18 @@ export async function transformImage(
 ): Promise<ImageTransformationResult> {
   let inputBody = body;
   let resize = params.resize;
+  const needsInfo = params.square || isHeightOnlyResize(params.resize);
 
-  if (params.square) {
+  if (needsInfo) {
     const [infoStream, transformStream] = body.tee();
     inputBody = transformStream;
     const info = await images.info(infoStream);
-    resize = buildSquareResize(info, params);
+
+    if (params.square) {
+      resize = buildSquareResize(info, params);
+    } else {
+      resize = buildMinHeightResize(info, params);
+    }
   }
 
   let pipeline = images.input(inputBody);
