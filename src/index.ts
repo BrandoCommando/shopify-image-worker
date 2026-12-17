@@ -2,9 +2,12 @@ import { HttpError, jsonResponse } from "./errors";
 import { fetchSourceImage } from "./fetch-image";
 import { transformImage } from "./transform";
 import {
+  applyCacheBustVersion,
   parseAllowedHosts,
+  parseImageBaseUrl,
   parseTransformParams,
   resolveOutputFormat,
+  resolvePathSourceUrl,
   validateSourceUrl,
 } from "./validation";
 
@@ -12,6 +15,7 @@ const DEFAULT_CACHE_CONTROL = "public, max-age=86400, stale-while-revalidate=604
 
 export interface WorkerEnv {
   IMAGES: ImagesBinding;
+  IMAGE_BASE_URL?: string;
   ALLOWED_HOSTS?: string;
   CACHE_CONTROL?: string;
 }
@@ -61,20 +65,35 @@ export async function handleRequest(request: Request, env: WorkerEnv): Promise<R
     return jsonResponse({ status: "ok" });
   }
 
-  if (url.pathname !== "/") {
-    return jsonResponse({ error: "Not found" }, 404);
-  }
-
   if (request.method !== "GET" && request.method !== "HEAD") {
     return jsonResponse({ error: "Method not allowed" }, 405, { Allow: "GET, HEAD" });
   }
 
   try {
     const allowedHosts = parseAllowedHosts(env.ALLOWED_HOSTS);
-    const sourceUrl = validateSourceUrl(url.searchParams.get("url"), allowedHosts);
-    const params = parseTransformParams(url.searchParams);
+    let sourceUrl: URL;
+    let fetchAllowedHosts = allowedHosts;
 
-    const downloaded = await fetchSourceImage(sourceUrl, allowedHosts);
+    if (url.pathname === "/") {
+      const rawUrl = url.searchParams.get("url");
+      if (!rawUrl || rawUrl.trim() === "") {
+        throw new HttpError(400, "Missing image path or url query parameter");
+      }
+      sourceUrl = validateSourceUrl(rawUrl, allowedHosts);
+    } else {
+      const baseUrl = parseImageBaseUrl(env.IMAGE_BASE_URL);
+      fetchAllowedHosts = new Set(allowedHosts);
+      fetchAllowedHosts.add(baseUrl.hostname.toLowerCase());
+      sourceUrl = validateSourceUrl(
+        resolvePathSourceUrl(url.pathname, baseUrl).toString(),
+        fetchAllowedHosts,
+      );
+    }
+
+    const params = parseTransformParams(url.searchParams);
+    sourceUrl = applyCacheBustVersion(sourceUrl, params.v);
+
+    const downloaded = await fetchSourceImage(sourceUrl, fetchAllowedHosts);
     const outputFormat = resolveOutputFormat(
       params.format,
       request.headers.get("Accept"),
@@ -85,6 +104,9 @@ export async function handleRequest(request: Request, env: WorkerEnv): Promise<R
     try {
       result = await transformImage(env.IMAGES, downloaded.body, params, outputFormat);
     } catch (error) {
+      if (error instanceof HttpError) {
+        throw error;
+      }
       if (isImagesError(error)) {
         throw mapImagesError(error);
       }

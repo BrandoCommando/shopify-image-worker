@@ -1,5 +1,6 @@
 import { HttpError } from "./errors";
 
+export const DEFAULT_IMAGE_BASE_URL = "https://cdn.shopify.com/s/files/1/0457/6926/1213/";
 export const DEFAULT_ALLOWED_HOSTS = ["cdn.shopify.com"] as const;
 export const MAX_DIMENSION = 4096;
 export const MAX_TRIM_PX = 4096;
@@ -55,6 +56,94 @@ export interface ParsedTransformParams {
   quality?: number;
   background?: string;
   anim?: boolean;
+  /**
+   * When true, pad the image to a square using max(source width, source height).
+   * Incompatible with explicit width/height.
+   */
+  square?: boolean;
+  /** Optional cache-busting token forwarded to the upstream image URL as `?v=`. */
+  v?: string;
+}
+
+export function parseImageBaseUrl(raw: string | undefined): URL {
+  const value = raw?.trim() || DEFAULT_IMAGE_BASE_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new HttpError(500, "Invalid IMAGE_BASE_URL configuration");
+  }
+
+  if (parsed.protocol !== "https:") {
+    throw new HttpError(500, "IMAGE_BASE_URL must use https");
+  }
+
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new HttpError(500, "IMAGE_BASE_URL must not include credentials");
+  }
+
+  if (parsed.port !== "") {
+    throw new HttpError(500, "IMAGE_BASE_URL must not specify a custom port");
+  }
+
+  if (parsed.search !== "" || parsed.hash !== "") {
+    throw new HttpError(500, "IMAGE_BASE_URL must not include query parameters or fragments");
+  }
+
+  if (!parsed.pathname.endsWith("/")) {
+    parsed.pathname = `${parsed.pathname}/`;
+  }
+
+  return parsed;
+}
+
+export function resolvePathSourceUrl(pathname: string, baseUrl: URL): URL {
+  const relativePath = pathname.startsWith("/") ? pathname.slice(1) : pathname;
+  if (relativePath === "" || relativePath.startsWith("/") || relativePath.endsWith("/")) {
+    throw new HttpError(400, "Invalid image path");
+  }
+
+  for (const segment of relativePath.split("/")) {
+    if (segment === "") {
+      throw new HttpError(400, "Invalid image path");
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      throw new HttpError(400, "Invalid image path encoding");
+    }
+    if (
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      decoded.includes("\0")
+    ) {
+      throw new HttpError(400, "Invalid image path");
+    }
+  }
+
+  let resolved: URL;
+  try {
+    resolved = new URL(relativePath, baseUrl);
+  } catch {
+    throw new HttpError(400, "Invalid image path");
+  }
+
+  if (
+    resolved.origin !== baseUrl.origin ||
+    resolved.username !== "" ||
+    resolved.password !== "" ||
+    resolved.search !== "" ||
+    resolved.hash !== "" ||
+    !resolved.pathname.startsWith(baseUrl.pathname) ||
+    resolved.pathname.length <= baseUrl.pathname.length
+  ) {
+    throw new HttpError(400, "Invalid image path");
+  }
+
+  return resolved;
 }
 
 export function parseAllowedHosts(raw: string | undefined): Set<string> {
@@ -232,6 +321,43 @@ function parseAnim(raw: string | null): boolean | undefined {
   throw new HttpError(400, 'Parameter "anim" must be "true" or "false"');
 }
 
+function parseSquare(raw: string | null): boolean | undefined {
+  if (raw === null || raw === "") {
+    return undefined;
+  }
+  const normalized = raw.toLowerCase();
+  if (normalized === "1" || normalized === "true") {
+    return true;
+  }
+  if (normalized === "0" || normalized === "false") {
+    return false;
+  }
+  throw new HttpError(400, 'Parameter "square" must be "1", "0", "true", or "false"');
+}
+
+function parseCacheBustVersion(raw: string | null): string | undefined {
+  if (raw === null || raw === "") {
+    return undefined;
+  }
+  // Shopify uses numeric asset versions (e.g. unix timestamps); allow a small safe charset.
+  if (!/^[A-Za-z0-9._-]{1,128}$/.test(raw)) {
+    throw new HttpError(
+      400,
+      'Invalid "v" value. Use 1-128 characters from A-Z, a-z, 0-9, ".", "_", or "-"',
+    );
+  }
+  return raw;
+}
+
+export function applyCacheBustVersion(sourceUrl: URL, v: string | undefined): URL {
+  if (v === undefined) {
+    return sourceUrl;
+  }
+  const withVersion = new URL(sourceUrl.toString());
+  withVersion.searchParams.set("v", v);
+  return withVersion;
+}
+
 export function parseTransformParams(searchParams: URLSearchParams): ParsedTransformParams {
   const width = parseIntInRange(searchParams.get("width"), "width", 1, MAX_DIMENSION);
   const height = parseIntInRange(searchParams.get("height"), "height", 1, MAX_DIMENSION);
@@ -242,6 +368,12 @@ export function parseTransformParams(searchParams: URLSearchParams): ParsedTrans
   const format = parseFormat(searchParams.get("format"));
   const quality = parseIntInRange(searchParams.get("quality"), "quality", 1, 100);
   const anim = parseAnim(searchParams.get("anim"));
+  const square = parseSquare(searchParams.get("square"));
+  const v = parseCacheBustVersion(searchParams.get("v"));
+
+  if (square && (width !== undefined || height !== undefined)) {
+    throw new HttpError(400, 'Parameter "square" cannot be combined with "width" or "height"');
+  }
 
   const resize: Omit<ImageTransform, "trim"> = {};
   if (width !== undefined) resize.width = width;
@@ -257,6 +389,8 @@ export function parseTransformParams(searchParams: URLSearchParams): ParsedTrans
     quality,
     background,
     anim,
+    square: square || undefined,
+    v,
   };
 }
 

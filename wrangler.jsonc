@@ -15,7 +15,9 @@
     // instead of the offline local simulator (requires `wrangler login`).
   },
   "vars": {
-    // Comma-separated hostnames allowed as `?url=` image sources (prevents open-proxy SSRF).
+    // Default base URL for path-based image requests (e.g. `GET /products/shirt.jpg`).
+    "IMAGE_BASE_URL": "https://cdn.shopify.com/s/files/1/0457/6926/1213/",
+    // Comma-separated hostnames allowed as `?url=` image sources and redirect targets (prevents open-proxy SSRF).
     // Add custom Shopify storefront domains here if serving images from `/cdn/shop/...`.
     "ALLOWED_HOSTS": "cdn.shopify.com",
     "CACHE_CONTROL": "public, max-age=86400, stale-while-revalidate=604800"

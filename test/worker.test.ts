@@ -3,19 +3,25 @@ import { handleRequest, type WorkerEnv } from "../src/index";
 import { MAX_IMAGE_BYTES } from "../src/fetch-image";
 
 const SAMPLE_SHOPIFY_URL = "https://cdn.shopify.com/s/files/1/0000/0001/files/shirt.png";
+const DEFAULT_BASE_URL = "https://cdn.shopify.com/s/files/1/0457/6926/1213/";
 const FAKE_IMAGE_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const FAKE_OUTPUT_BYTES = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00]);
 
 interface RecordedCalls {
   inputCount: number;
+  infoCount: number;
   transforms: ImageTransform[];
   outputs: ImageOutputOptions[];
 }
 
 function createMockImages(
-  options: { outputError?: Error } = {},
+  options: {
+    outputError?: Error;
+    info?: ImageInfoResponse;
+    infoError?: Error;
+  } = {},
 ): { images: ImagesBinding; calls: RecordedCalls } {
-  const calls: RecordedCalls = { inputCount: 0, transforms: [], outputs: [] };
+  const calls: RecordedCalls = { inputCount: 0, infoCount: 0, transforms: [], outputs: [] };
 
   const transformer: ImageTransformer = {
     transform(transform) {
@@ -54,7 +60,20 @@ function createMockImages(
       calls.inputCount += 1;
       return transformer;
     },
-    info: vi.fn(),
+    async info() {
+      calls.infoCount += 1;
+      if (options.infoError) {
+        throw options.infoError;
+      }
+      return (
+        options.info ?? {
+          format: "image/png",
+          fileSize: FAKE_IMAGE_BYTES.byteLength,
+          width: 1400,
+          height: 600,
+        }
+      );
+    },
     text: vi.fn(),
     hosted: {} as ImagesBinding["hosted"],
   } satisfies ImagesBinding;
@@ -103,20 +122,108 @@ describe("routing and HTTP methods", () => {
     expect(res.body).toBeNull();
   });
 
-  it("returns 404 for unknown paths", async () => {
+  it("resolves relative paths against the default base URL and forwards v for cache-busting", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(mockUpstreamImage("image/jpeg"));
+    const { images, calls } = createMockImages();
+
+    const res = await handleRequest(
+      new Request(
+        "https://worker.example/products/HC_6098_Full_c5433navy_20d.jpg?v=1618415963&width=600&format=webp",
+      ),
+      makeEnv(images),
+    );
+
+    expect(res.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(
+      `${DEFAULT_BASE_URL}products/HC_6098_Full_c5433navy_20d.jpg?v=1618415963`,
+    );
+    expect(calls.transforms).toEqual([{ width: 600 }]);
+    expect(calls.outputs).toEqual([{ format: "image/webp" }]);
+  });
+
+  it("ignores ?url= when a relative image path is provided", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(mockUpstreamImage("image/jpeg"));
+    const { images } = createMockImages();
+
+    const res = await handleRequest(
+      new Request(
+        `https://worker.example/products/shirt.jpg?url=${encodeURIComponent("https://evil.example/x.png")}`,
+      ),
+      makeEnv(images),
+    );
+
+    expect(res.status).toBe(200);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(`${DEFAULT_BASE_URL}products/shirt.jpg`);
+  });
+
+  it("preserves percent-encoded filenames in relative paths", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(mockUpstreamImage("image/jpeg"));
+    const { images } = createMockImages();
+
+    const res = await handleRequest(
+      new Request("https://worker.example/products/my%20shirt.jpg?v=1"),
+      makeEnv(images),
+    );
+
+    expect(res.status).toBe(200);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(`${DEFAULT_BASE_URL}products/my%20shirt.jpg?v=1`);
+  });
+
+  it("supports overriding IMAGE_BASE_URL (including without a trailing slash)", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(mockUpstreamImage("image/jpeg"));
+    const { images } = createMockImages();
+
+    const res = await handleRequest(
+      new Request("https://worker.example/products/hat.jpg?v=42&format=webp"),
+      makeEnv(images, { IMAGE_BASE_URL: "https://shop.example.com/cdn/shop" }),
+    );
+
+    expect(res.status).toBe(200);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(
+      "https://shop.example.com/cdn/shop/products/hat.jpg?v=42",
+    );
+  });
+
+  it("applies worker v over an existing v in ?url=", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(mockUpstreamImage("image/png"));
+    const { images } = createMockImages();
+
+    const res = await handleRequest(
+      new Request(
+        `https://worker.example/?url=${encodeURIComponent(`${SAMPLE_SHOPIFY_URL}?v=111`)}&v=222&format=png`,
+      ),
+      makeEnv(images),
+    );
+
+    expect(res.status).toBe(200);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(`${SAMPLE_SHOPIFY_URL}?v=222`);
+  });
+
+  it("returns 404 when a relative path image is missing upstream", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response("not found", { status: 404 }));
     const { images } = createMockImages();
     const res = await handleRequest(new Request("https://worker.example/other"), makeEnv(images));
     expect(res.status).toBe(404);
   });
 
-  it("returns 405 for non-GET/HEAD requests", async () => {
+  it("returns 405 for non-GET/HEAD requests on root and image paths", async () => {
     const { images } = createMockImages();
-    const res = await handleRequest(
-      new Request("https://worker.example/", { method: "POST" }),
-      makeEnv(images),
-    );
-    expect(res.status).toBe(405);
-    expect(res.headers.get("Allow")).toBe("GET, HEAD");
+    for (const target of ["https://worker.example/", "https://worker.example/products/shirt.jpg"]) {
+      const res = await handleRequest(new Request(target, { method: "POST" }), makeEnv(images));
+      expect(res.status).toBe(405);
+      expect(res.headers.get("Allow")).toBe("GET, HEAD");
+    }
   });
 });
 
@@ -164,6 +271,36 @@ describe("source URL validation", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("Content-Type")).toBe("image/webp");
   });
+
+  it.each([
+    ["double leading slash", "https://worker.example//evil.example/a.png"],
+    ["triple leading slash", "https://worker.example///evil.example/a.png"],
+    ["embedded full URL", "https://worker.example/https://evil.example/a.png"],
+    ["scheme-only URL", "https://worker.example/http:evil.example/a.png"],
+    ["trailing slash", "https://worker.example/products/"],
+    ["empty path segment", "https://worker.example/products//a.png"],
+    ["encoded slash traversal", "https://worker.example/products/..%2f..%2fsecret.jpg"],
+    ["encoded backslash traversal", "https://worker.example/products/..%5csecret.jpg"],
+    ["null byte", "https://worker.example/products/a%00b.jpg"],
+    ["malformed percent encoding", "https://worker.example/products/a%ZZ.jpg"],
+  ])("rejects invalid relative path (%s) with 400", async (_label, requestUrl) => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const { images } = createMockImages();
+    const res = await handleRequest(new Request(requestUrl), makeEnv(images));
+    expect(res.status).toBe(400);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("returns 500 when IMAGE_BASE_URL is misconfigured", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const { images } = createMockImages();
+    const res = await handleRequest(
+      new Request("https://worker.example/products/a.jpg"),
+      makeEnv(images, { IMAGE_BASE_URL: "http://cdn.shopify.com/s/files/" }),
+    );
+    expect(res.status).toBe(500);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe("transform parameter validation", () => {
@@ -184,6 +321,12 @@ describe("transform parameter validation", () => {
     "quality=101",
     "anim=maybe",
     "background=javascript:alert(1)",
+    "v=has spaces",
+    "v=bad/value",
+    `v=${"a".repeat(129)}`,
+    "square=maybe",
+    "square=1&width=800",
+    "square=1&height=800",
   ])("rejects invalid query parameter %s with 400", async (param) => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const { images } = createMockImages();
@@ -193,6 +336,63 @@ describe("transform parameter validation", () => {
     );
     expect(res.status).toBe(400);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("square padding", () => {
+  it("pads landscape images to max(width, height) with fit=pad", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(mockUpstreamImage("image/jpeg"));
+    const { images, calls } = createMockImages({
+      info: { format: "image/jpeg", fileSize: 1000, width: 1400, height: 600 },
+    });
+
+    const res = await handleRequest(
+      new Request(
+        `https://worker.example/?url=${encodeURIComponent(SAMPLE_SHOPIFY_URL)}&square=1&format=webp`,
+      ),
+      makeEnv(images),
+    );
+
+    expect(res.status).toBe(200);
+    expect(calls.infoCount).toBe(1);
+    expect(calls.transforms).toEqual([{ width: 1400, height: 1400, fit: "pad" }]);
+    expect(calls.outputs).toEqual([{ format: "image/webp" }]);
+  });
+
+  it("pads portrait images to max(width, height) and applies background", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(mockUpstreamImage("image/png"));
+    const { images, calls } = createMockImages({
+      info: { format: "image/png", fileSize: 1000, width: 600, height: 1400 },
+    });
+
+    const res = await handleRequest(
+      new Request(
+        `https://worker.example/?url=${encodeURIComponent(SAMPLE_SHOPIFY_URL)}&square=1&background=%23ffffff&format=jpeg`,
+      ),
+      makeEnv(images),
+    );
+
+    expect(res.status).toBe(200);
+    expect(calls.transforms).toEqual([
+      { width: 1400, height: 1400, fit: "pad", background: "#ffffff" },
+    ]);
+    expect(calls.outputs).toEqual([{ format: "image/jpeg", background: "#ffffff" }]);
+  });
+
+  it("rejects square on SVG sources with 422", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(mockUpstreamImage("image/png"));
+    const { images } = createMockImages({
+      info: { format: "image/svg+xml" },
+    });
+
+    const res = await handleRequest(
+      new Request(
+        `https://worker.example/?url=${encodeURIComponent(SAMPLE_SHOPIFY_URL)}&square=1&format=png`,
+      ),
+      makeEnv(images),
+    );
+
+    expect(res.status).toBe(422);
   });
 });
 
